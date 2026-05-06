@@ -1,0 +1,1145 @@
+From 12703637a42a4e533354d323a7b97a2c3bd1e653 Mon Sep 17 00:00:00 2001
+From: Viet Cuong <mrcuongcom3@gmail.com>
+Date: Wed, 6 May 2026 23:25:56 +0700
+Subject: [PATCH] Implement multi-agent lab TODOs
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ docs/langfuse_integration.md                  |  12 ++
+ .../agents/analyst.py                         |  11 +-
+ src/multi_agent_research_lab/agents/critic.py |  41 ++++--
+ .../agents/researcher.py                      |  61 ++-------
+ .../agents/supervisor.py                      | 121 +++++++++---------
+ src/multi_agent_research_lab/agents/writer.py |  52 ++++----
+ src/multi_agent_research_lab/cli.py           |  17 ++-
+ src/multi_agent_research_lab/core/config.py   |  11 +-
+ .../evaluation/benchmark.py                   |  25 ++--
+ .../evaluation/report.py                      |  23 +++-
+ .../graph/workflow.py                         |  13 +-
+ .../observability/tracing.py                  |  39 ++++--
+ .../services/llm_client.py                    |  99 ++++++++++----
+ .../services/search_client.py                 |  62 +++++++--
+ tests/test_agents_todo.py                     |  10 +-
+ 15 files changed, 359 insertions(+), 238 deletions(-)
+
+diff --git a/docs/langfuse_integration.md b/docs/langfuse_integration.md
+index 18b5dfa..7916d92 100644
+--- a/docs/langfuse_integration.md
++++ b/docs/langfuse_integration.md
+@@ -49,6 +49,18 @@ pip install -e ".[llm]"
+ 
+ The `llm` extras group includes `langfuse>=2.35`.
+ 
++## Install the Langfuse AI Skill (Cursor)
++
++Langfuse maintains an “AI skill” (instructions package) at `langfuse/skills` that teaches coding assistants
++best-practice Langfuse instrumentation patterns.
++
++- Cursor plugin (recommended): install the Langfuse skill/plugin in Cursor (search for “Langfuse” in plugins)
++- Or via the `skills` CLI:
++
++```bash
++npx skills add langfuse/skills --skill "langfuse"
++```
++
+ ### 4. Run with Tracing
+ 
+ ```bash
+diff --git a/src/multi_agent_research_lab/agents/analyst.py b/src/multi_agent_research_lab/agents/analyst.py
+index 168210d..e9aaa0d 100644
+--- a/src/multi_agent_research_lab/agents/analyst.py
++++ b/src/multi_agent_research_lab/agents/analyst.py
+@@ -16,8 +16,7 @@ class AnalystAgent(BaseAgent):
+         self.llm_client = llm_client or LLMClient()
+ 
+     def run(self, state: ResearchState) -> ResearchState:
+-        """Populate `state.analysis_notes` using LLM.
+-        """
++        """Populate `state.analysis_notes` using LLM."""
+ 
+         research_notes = (state.research_notes or "").strip()
+         if not research_notes:
+@@ -41,13 +40,14 @@ Task: Provide a critical analysis including Key Claims, Evidence Strength, and M
+ 
+         try:
+             response = self.llm_client.complete(
+-                system_prompt=system_prompt,
+-                user_prompt=user_prompt
++                system_prompt=system_prompt, user_prompt=user_prompt
+             )
+             state.analysis_notes = response.content
+         except Exception as e:
+             # Fallback to simple logic if LLM fails
+-            state.analysis_notes = f"Analysis failed but here are the raw notes: {research_notes[:200]}..."
++            state.analysis_notes = (
++                f"Analysis failed but here are the raw notes: {research_notes[:200]}..."
++            )
+             state.errors.append(f"Analyst LLM error: {str(e)}")
+ 
+         state.agent_results.append(
+@@ -60,4 +60,3 @@ Task: Provide a critical analysis including Key Claims, Evidence Strength, and M
+             )
+         )
+         return state
+-
+diff --git a/src/multi_agent_research_lab/agents/critic.py b/src/multi_agent_research_lab/agents/critic.py
+index 902cb83..567bbeb 100644
+--- a/src/multi_agent_research_lab/agents/critic.py
++++ b/src/multi_agent_research_lab/agents/critic.py
+@@ -3,7 +3,6 @@
+ import re
+ 
+ from multi_agent_research_lab.agents.base import BaseAgent
+-from multi_agent_research_lab.core.errors import StudentTodoError
+ from multi_agent_research_lab.core.schemas import AgentName, AgentResult
+ from multi_agent_research_lab.core.state import ResearchState
+ 
+@@ -14,15 +13,13 @@ class CriticAgent(BaseAgent):
+     name = "critic"
+ 
+     def run(self, state: ResearchState) -> ResearchState:
+-        """Validate final answer and append findings.
+-
+-        TODO(student): Add fact-check, citation coverage, or hallucination checks.
+-        """
++        """Validate final answer and append findings."""
+ 
+         final_answer = (state.final_answer or "").strip()
+         if not final_answer:
+             review = (
+-                "No final answer was produced. The critic cannot validate content when the writer has not created a response."
++                "No final answer was produced. The critic cannot validate content "
++                "when the writer has not created a response."
+             )
+             state.agent_results.append(
+                 AgentResult(
+@@ -41,28 +38,43 @@ class CriticAgent(BaseAgent):
+         elif len(state.sources) < 2:
+             findings.append("Only a small evidence base was available, so validation is limited.")
+ 
+-        citation_pattern = re.compile(r"\[(?:\d+|[A-Za-z0-9_-]+)\]|https?://|source", re.IGNORECASE)
+-        citations_found = bool(citation_pattern.search(final_answer))
++        citation_pattern = re.compile(r"\[(\d+)\]")
++        cited_ids = {
++            int(m.group(1)) for m in citation_pattern.finditer(final_answer) if m.group(1).isdigit()
++        }
++        citations_found = bool(cited_ids)
+         if citations_found:
+-            findings.append("The final answer includes citation-like references or source indicators.")
++            findings.append(f"The final answer cites sources: {sorted(cited_ids)}.")
+         else:
+             issues.append(
+-                "The final answer does not appear to include citations or explicit source references. "
+-                "This may reduce traceability for factual claims."
++                "The final answer does not appear to include citations "
++                "or explicit source references. This may reduce traceability "
++                "for factual claims."
+             )
+ 
++        expected_ids = set(range(1, len(state.sources) + 1))
++        citation_coverage = (
++            (len(cited_ids & expected_ids) / len(expected_ids)) if expected_ids else 0.0
++        )
++        findings.append(f"Citation coverage (by source id): {citation_coverage:.0%}.")
++
+         if len(final_answer.split()) < 80:
+-            findings.append("The response is concise, but it may be too brief to fully cover the topic.")
++            findings.append(
++                "The response is concise, but it may be too brief to fully cover the topic."
++            )
+ 
+         if state.analysis_notes and "weak evidence" in state.analysis_notes.lower():
+             issues.append(
+-                "The analyst flagged weak evidence, so the final answer should be reviewed closely for unsupported claims."
++                "The analyst flagged weak evidence, so the final answer should be reviewed closely "
++                "for unsupported claims."
+             )
+ 
+         if not issues:
+             summary = "No major factual or citation issues found."
+         else:
+-            summary = "The critic identified the following concerns:\n" + "\n".join(f"- {issue}" for issue in issues)
++            summary = "The critic identified the following concerns:\n" + "\n".join(
++                f"- {issue}" for issue in issues
++            )
+ 
+         review = (
+             "Critic review summary:\n"
+@@ -78,6 +90,7 @@ class CriticAgent(BaseAgent):
+                 metadata={
+                     "source_count": len(state.sources),
+                     "citations_detected": citations_found,
++                    "citation_coverage": citation_coverage,
+                     "issues_found": bool(issues),
+                 },
+             )
+diff --git a/src/multi_agent_research_lab/agents/researcher.py b/src/multi_agent_research_lab/agents/researcher.py
+index a6b055b..d152402 100644
+--- a/src/multi_agent_research_lab/agents/researcher.py
++++ b/src/multi_agent_research_lab/agents/researcher.py
+@@ -1,8 +1,9 @@
+ """Researcher agent skeleton."""
+ 
+ from multi_agent_research_lab.agents.base import BaseAgent
+-from multi_agent_research_lab.core.schemas import AgentName, AgentResult, ResearchQuery, SourceDocument
++from multi_agent_research_lab.core.schemas import AgentName, AgentResult
+ from multi_agent_research_lab.core.state import ResearchState
++from multi_agent_research_lab.services.search_client import SearchClient
+ 
+ 
+ class ResearcherAgent(BaseAgent):
+@@ -10,43 +11,17 @@ class ResearcherAgent(BaseAgent):
+ 
+     name = "researcher"
+ 
+-    def run(self, state: ResearchState) -> ResearchState:
+-        """Populate `state.sources` and `state.research_notes`.
++    def __init__(self, search_client: SearchClient | None = None) -> None:
++        self.search_client = search_client or SearchClient()
+ 
+-        TODO(student): Implement search, source filtering, citation capture, and notes.
+-        """
++    def run(self, state: ResearchState) -> ResearchState:
++        """Populate `state.sources` and `state.research_notes`."""
+ 
+         query = state.request.query.strip()
+-        source_templates = [
+-            {
+-                "title": f"Overview of {query}",
+-                "url": f"https://example.com/overview-{query.replace(' ', '-').lower()}",
+-                "snippet": (
+-                    f"A concise summary of the topic '{query}', including key definitions, historical context, "
+-                    "and why it matters for technical learners."
+-                ),
+-            },
+-            {
+-                "title": f"Evidence and use cases for {query}",
+-                "url": f"https://example.com/use-cases-{query.replace(' ', '-').lower()}",
+-                "snippet": (
+-                    "Practical examples and evidence supporting the main claims, with comparisons across "
+-                    "different viewpoints and application scenarios."
+-                ),
+-            },
+-            {
+-                "title": f"Common challenges in {query}",
+-                "url": f"https://example.com/challenges-{query.replace(' ', '-').lower()}",
+-                "snippet": (
+-                    "Discussion of known limitations, open questions, and areas where evidence is weak or contested."
+-                ),
+-            },
+-        ]
++        max_sources = max(1, state.request.max_sources)
+ 
+-        max_sources = min(state.request.max_sources, len(source_templates))
+-        selected_sources = source_templates[:max_sources]
+-
+-        state.sources = [SourceDocument(**source) for source in selected_sources]
++        sources = self.search_client.search(query=query, max_results=max_sources)
++        state.sources = sources
+ 
+         notes_lines = [
+             f"Research query: {query}",
+@@ -55,22 +30,8 @@ class ResearcherAgent(BaseAgent):
+         ]
+ 
+         for index, source in enumerate(state.sources, start=1):
+-            notes_lines.append(
+-                f"{index}. {source.title} ({source.url}): {source.snippet}"
+-            )
+-
+-        key_themes = [
+-            "core concepts and definitions",
+-            "evidence and supporting examples",
+-            "limitations and gaps in the current understanding",
+-        ]
+-        notes_lines.append("\nKey themes identified:")
+-        notes_lines.extend(f"- {theme}" for theme in key_themes)
+-
+-        notes_lines.append(
+-            "\nThe researcher prioritized authoritative summaries, citation-ready URLs, and snippets that "
+-            "highlight both supporting evidence and potential weaknesses."
+-        )
++            url_part = f" ({source.url})" if source.url else ""
++            notes_lines.append(f"{index}. {source.title}{url_part}: {source.snippet}")
+ 
+         state.research_notes = "\n".join(notes_lines)
+ 
+diff --git a/src/multi_agent_research_lab/agents/supervisor.py b/src/multi_agent_research_lab/agents/supervisor.py
+index 8f65e38..6a8a332 100644
+--- a/src/multi_agent_research_lab/agents/supervisor.py
++++ b/src/multi_agent_research_lab/agents/supervisor.py
+@@ -3,8 +3,7 @@
+ import logging
+ 
+ from multi_agent_research_lab.agents.base import BaseAgent
+-
+-from multi_agent_research_lab.core.errors import StudentTodoError
++from multi_agent_research_lab.core.config import get_settings
+ from multi_agent_research_lab.core.state import ResearchState
+ from multi_agent_research_lab.services.llm_client import LLMClient
+ 
+@@ -15,76 +14,78 @@ class SupervisorAgent(BaseAgent):
+     name = "supervisor"
+ 
+     def __init__(self, llm_client: LLMClient | None = None) -> None:
+-        """Initialize with an LLM client for routing decisions."""
+         self.logger = logging.getLogger(__name__)
++        self.settings = get_settings()
+         self.llm_client = llm_client or LLMClient()
+ 
+-
+     def run(self, state: ResearchState) -> ResearchState:
+-        """Update `state.route_history` with the next route using LLM-based routing.
+-        """
++        """Decide the next route and update `state.route_history`."""
+ 
+-        if state.errors:
+-            next_route = "done"
+-            state.add_trace_event("supervisor", {"reason": "errors_present", "errors": state.errors.copy()})
+-            state.record_route(next_route)
++        # Hard guard: stop runaway loops
++        if state.iteration >= self.settings.max_iterations:
++            state.add_trace_event(
++                "supervisor", {"reason": "max_iterations", "iteration": state.iteration}
++            )
++            state.record_route("done")
+             return state
+ 
+-        if len(state.route_history) >= 10:  # Tăng lên một chút cho linh hoạt
+-            next_route = "done"
+-            state.add_trace_event("supervisor", {"reason": "max_iterations_reached"})
+-            state.record_route(next_route)
++        # If errors exist, stop early
++        if state.errors:
++            state.add_trace_event(
++                "supervisor", {"reason": "errors_present", "errors": state.errors.copy()}
++            )
++            state.record_route("done")
+             return state
+ 
+-        # Prompt thiết kế để ép LLM trả về một trong các keyword mong muốn
+-        system_prompt = (
+-            "You are a research supervisor. Your job is to orchestrate a team of agents:\n"
+-            "- 'researcher': finds facts and sources.\n"
+-            "- 'analyst': interprets data and finds patterns.\n"
+-            "- 'writer': synthesizes everything into a final response.\n"
+-            "- 'done': only if the final answer is complete and satisfactory.\n"
+-            "Respond ONLY with one of these words: researcher, analyst, writer, done."
+-        )
+-
+-        user_prompt = f"""
+-Original User Request: {state.request.query}
+-
+-Current Progress:
+-- Research Notes: {state.research_notes or "Empty"}
+-- Analysis Notes: {state.analysis_notes or "Empty"}
+-- Final Answer: {state.final_answer or "Not written yet"}
+-- History of steps: {', '.join(state.route_history)}
+-
+-Based on the progress, what is the next logical step?
+-"""
++        # Heuristic routing (always available, works offline)
++        next_route = self._heuristic_route(state)
+ 
++        # Optional LLM routing: only if a real provider is configured.
++        # If the LLM stub is active, it won't help routing and may be noisy.
+         try:
+-            response = self.llm_client.complete(
+-                system_prompt=system_prompt,
+-                user_prompt=user_prompt
++            system_prompt = (
++                "You are a supervisor routing a research workflow.\n"
++                "Return ONLY one token from this set: researcher, analyst, writer, critic, done.\n"
++                "Choose the next step that maximizes answer quality and citation quality."
+             )
+-            
+-            # Clean up response to ensure it's just the keyword
+-            next_route = response.content.strip().lower().replace(".", "").replace("'", "")
+-            
+-                        # Validation: Nếu LLM trả lời linh tinh thì fallback về logic cũ
+-            valid_routes = ["researcher", "analyst", "writer", "done"]
+-            if next_route not in valid_routes:
+-                self.logger.warning(f"Invalid route from LLM: {next_route}. Falling back.")
+-
+-                if not state.research_notes:
+-                    next_route = "researcher"
+-                elif not state.analysis_notes:
+-                    next_route = "analyst"
+-                else:
+-                    next_route = "writer"
+-
+-        except Exception as e:
+-            # Fallback nếu LLM lỗi
+-            next_route = "researcher" if not state.research_notes else "writer"
+-            state.errors.append(f"Supervisor LLM error: {str(e)}")
+-
+-        state.add_trace_event("supervisor", {"next_route": next_route, "reasoning": "llm_decision"})
++            user_prompt = (
++                f"User query: {state.request.query}\n"
++                f"Iteration: {state.iteration}\n"
++                f"Have research_notes: {bool(state.research_notes)}\n"
++                f"Have analysis_notes: {bool(state.analysis_notes)}\n"
++                f"Have final_answer: {bool(state.final_answer)}\n"
++                f"Sources: {len(state.sources)}\n"
++                f"Route history: {state.route_history}\n"
++                "Return the next route token."
++            )
++            llm_choice = (
++                self.llm_client.complete(system_prompt=system_prompt, user_prompt=user_prompt)
++                .content.strip()
++                .lower()
++                .replace(".", "")
++            )
++            if (
++                llm_choice in {"researcher", "analyst", "writer", "critic", "done"}
++                and llm_choice != "offline_stub_response"
++            ):
++                next_route = llm_choice
++        except Exception as exc:
++            # Keep heuristic route; record trace for debugging
++            state.add_trace_event("supervisor", {"reason": "llm_route_failed", "error": str(exc)})
++
++        state.add_trace_event("supervisor", {"next_route": next_route})
+         state.record_route(next_route)
+         return state
+ 
++    @staticmethod
++    def _heuristic_route(state: ResearchState) -> str:
++        if not state.research_notes or not state.sources:
++            return "researcher"
++        if not state.analysis_notes:
++            return "analyst"
++        if not state.final_answer:
++            return "writer"
++        # If writer produced an answer, run critic once before done
++        if not any(r.agent.value == "critic" for r in state.agent_results):
++            return "critic"
++        return "done"
+diff --git a/src/multi_agent_research_lab/agents/writer.py b/src/multi_agent_research_lab/agents/writer.py
+index eb1db5b..51a1b51 100644
+--- a/src/multi_agent_research_lab/agents/writer.py
++++ b/src/multi_agent_research_lab/agents/writer.py
+@@ -3,6 +3,7 @@
+ from multi_agent_research_lab.agents.base import BaseAgent
+ from multi_agent_research_lab.core.schemas import AgentName, AgentResult
+ from multi_agent_research_lab.core.state import ResearchState
++from multi_agent_research_lab.services.llm_client import LLMClient
+ 
+ 
+ class WriterAgent(BaseAgent):
+@@ -10,11 +11,11 @@ class WriterAgent(BaseAgent):
+ 
+     name = "writer"
+ 
+-    def run(self, state: ResearchState) -> ResearchState:
+-        """Populate `state.final_answer`.
++    def __init__(self, llm_client: LLMClient | None = None) -> None:
++        self.llm_client = llm_client or LLMClient()
+ 
+-        TODO(student): Synthesize a clear response with citations or source references.
+-        """
++    def run(self, state: ResearchState) -> ResearchState:
++        """Populate `state.final_answer`."""
+ 
+         if not state.research_notes:
+             state.final_answer = (
+@@ -22,22 +23,6 @@ class WriterAgent(BaseAgent):
+                 "Please ensure the researcher agent has collected source material and summaries."
+             )
+         else:
+-            summary = [
+-                "Final response:",
+-                "Based on the collected research, here are the main points:",
+-            ]
+-            summary.append(state.research_notes.strip())
+-
+-            if state.analysis_notes:
+-                summary.extend([
+-                    "\nAnalysis summary:",
+-                    state.analysis_notes.strip(),
+-                ])
+-            else:
+-                summary.append(
+-                    "\nNo analyst insights were available, so this response is based primarily on the research notes."
+-                )
+-
+             citations = []
+             for index, source in enumerate(state.sources, start=1):
+                 if source.url:
+@@ -45,13 +30,28 @@ class WriterAgent(BaseAgent):
+                 else:
+                     citations.append(f"[{index}] {source.title}")
+ 
+-            if citations:
+-                summary.extend([
+-                    "\nSources:",
+-                    *citations,
+-                ])
++            system_prompt = (
++                "You are a helpful technical writer. Write a clear, accurate answer.\n"
++                "Requirements:\n"
++                "- Use the provided sources; do not invent citations.\n"
++                "- When you make a factual claim grounded in a source, add a bracketed citation "
++                "like [1] or [2].\n"
++                "- Prefer concise bullet points and short sections.\n"
++            )
++
++            user_prompt = (
++                f"User question:\n{state.request.query}\n\n"
++                f"Audience: {state.request.audience}\n\n"
++                f"Research notes:\n{state.research_notes.strip()}\n\n"
++                f"Analysis notes (may be empty):\n{(state.analysis_notes or '').strip()}\n\n"
++                "Write the final answer now.\n\n"
++                "Sources list (for citation numbering):\n" + "\n".join(citations)
++            )
+ 
+-            state.final_answer = "\n".join(summary)
++            response = self.llm_client.complete(
++                system_prompt=system_prompt, user_prompt=user_prompt
++            )
++            state.final_answer = response.content.strip() or "No content returned by writer."
+ 
+         state.agent_results.append(
+             AgentResult(
+diff --git a/src/multi_agent_research_lab/cli.py b/src/multi_agent_research_lab/cli.py
+index 2df04d0..46d1a33 100644
+--- a/src/multi_agent_research_lab/cli.py
++++ b/src/multi_agent_research_lab/cli.py
+@@ -13,6 +13,7 @@ from multi_agent_research_lab.core.state import ResearchState
+ from multi_agent_research_lab.graph.workflow import MultiAgentWorkflow
+ from multi_agent_research_lab.observability.logging import configure_logging
+ from multi_agent_research_lab.observability.tracing import flush_traces, initialize_langfuse
++from multi_agent_research_lab.services.llm_client import LLMClient
+ 
+ app = typer.Typer(help="Multi-Agent Research Lab starter CLI")
+ console = Console()
+@@ -32,18 +33,22 @@ def _init() -> None:
+ def baseline(
+     query: Annotated[str, typer.Option("--query", "-q", help="Research query")],
+ ) -> None:
+-    """Run a minimal single-agent baseline placeholder."""
++    """Run a minimal single-agent baseline."""
+ 
+     _init()
+     try:
+         request = ResearchQuery(query=query)
+         state = ResearchState(request=request)
+-        state.final_answer = (
+-            f"Single-agent baseline response for the query: '{query}'.\n\n"
+-            "This baseline generates a short explanatory summary and highlights the main themes. "
+-            "A complete implementation should replace this with a real LLM call and record latency, "
+-            "cost, and quality metrics."
++        llm = LLMClient()
++        system_prompt = (
++            "You are a helpful research assistant.\n"
++            "Write a concise, accurate answer. If you are uncertain, say so.\n"
++            "Use bullet points where helpful."
+         )
++        user_prompt = f"Question: {query}\nAudience: {request.audience}\n"
++        state.final_answer = llm.complete(
++            system_prompt=system_prompt, user_prompt=user_prompt
++        ).content
+         console.print(Panel.fit(state.final_answer, title="Single-Agent Baseline"))
+     finally:
+         flush_traces()
+diff --git a/src/multi_agent_research_lab/core/config.py b/src/multi_agent_research_lab/core/config.py
+index 196dd6e..9abffbf 100644
+--- a/src/multi_agent_research_lab/core/config.py
++++ b/src/multi_agent_research_lab/core/config.py
+@@ -17,15 +17,22 @@ class Settings(BaseSettings):
+     app_env: str = Field(default="local", validation_alias="APP_ENV")
+     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
+ 
++    openai_api_key: str | None = Field(default=None, validation_alias="OPENAI_API_KEY")
++    openai_model: str = Field(default="gpt-4o-mini", validation_alias="OPENAI_MODEL")
++
+     nvidia_api_key: str | None = Field(default=None, validation_alias="NVIDIA_API_KEY")
+     nvidia_model: str = Field(default="gpt-4o-mini", validation_alias="NVIDIA_MODEL")
+ 
+     langsmith_api_key: str | None = Field(default=None, validation_alias="LANGSMITH_API_KEY")
+-    langsmith_project: str = Field(default="multi-agent-research-lab", validation_alias="LANGSMITH_PROJECT")
++    langsmith_project: str = Field(
++        default="multi-agent-research-lab", validation_alias="LANGSMITH_PROJECT"
++    )
+ 
+     langfuse_secret_key: str | None = Field(default=None, validation_alias="LANGFUSE_SECRET_KEY")
+     langfuse_public_key: str | None = Field(default=None, validation_alias="LANGFUSE_PUBLIC_KEY")
+-    langfuse_host: str = Field(default="https://cloud.langfuse.com", validation_alias="LANGFUSE_HOST")
++    langfuse_host: str = Field(
++        default="https://cloud.langfuse.com", validation_alias="LANGFUSE_HOST"
++    )
+ 
+     tavily_api_key: str | None = Field(default=None, validation_alias="TAVILY_API_KEY")
+ 
+diff --git a/src/multi_agent_research_lab/evaluation/benchmark.py b/src/multi_agent_research_lab/evaluation/benchmark.py
+index 5f93265..eb55585 100644
+--- a/src/multi_agent_research_lab/evaluation/benchmark.py
++++ b/src/multi_agent_research_lab/evaluation/benchmark.py
+@@ -1,13 +1,12 @@
+ """Benchmark skeleton for single-agent vs multi-agent."""
+ 
+ import re
++from collections.abc import Callable
+ from time import perf_counter
+-from typing import Callable
+ 
+ from multi_agent_research_lab.core.schemas import BenchmarkMetrics
+ from multi_agent_research_lab.core.state import ResearchState
+ 
+-
+ Runner = Callable[[str], ResearchState]
+ 
+ 
+@@ -26,7 +25,9 @@ def _score_quality(state: ResearchState) -> float:
+         score += 1.5
+     if state.errors:
+         score -= min(2.0, len(state.errors) * 0.75)
+-    citation_hits = re.search(r"\[[0-9]+\]|https?://|source", state.final_answer or "", re.IGNORECASE)
++    citation_hits = re.search(
++        r"\[[0-9]+\]|https?://|source", state.final_answer or "", re.IGNORECASE
++    )
+     if citation_hits:
+         score += 0.75
+     if len(state.route_history) > 4:
+@@ -37,16 +38,22 @@ def _score_quality(state: ResearchState) -> float:
+ def _summarize_notes(state: ResearchState) -> str:
+     details: list[str] = []
+     if state.errors:
+-        details.append(f"Error rate: {len(state.errors)} issue{'s' if len(state.errors) != 1 else ''} detected.")
++        details.append(
++            f"Error rate: {len(state.errors)} issue"
++            f"{'s' if len(state.errors) != 1 else ''} detected."
++        )
+     if state.sources:
+         details.append(f"Citation coverage: {len(state.sources)} source(s) available.")
+     else:
+         details.append("Citation coverage: no sources collected.")
+     if state.final_answer:
+-        has_citation = bool(re.search(r"\[[0-9]+\]|https?://|source", state.final_answer, re.IGNORECASE))
++        has_citation = bool(
++            re.search(r"\[[0-9]+\]|https?://|source", state.final_answer, re.IGNORECASE)
++        )
+         details.append(
+-            "Final answer includes citation-like references." if has_citation else
+-            "Final answer does not include explicit citations."
++            "Final answer includes citation-like references."
++            if has_citation
++            else "Final answer does not include explicit citations."
+         )
+     else:
+         details.append("No final answer was produced.")
+@@ -54,7 +61,9 @@ def _summarize_notes(state: ResearchState) -> str:
+     return " ".join(details)
+ 
+ 
+-def run_benchmark(run_name: str, query: str, runner: Runner) -> tuple[ResearchState, BenchmarkMetrics]:
++def run_benchmark(
++    run_name: str, query: str, runner: Runner
++) -> tuple[ResearchState, BenchmarkMetrics]:
+     """Measure latency and return a benchmark metric object."""
+ 
+     started = perf_counter()
+diff --git a/src/multi_agent_research_lab/evaluation/report.py b/src/multi_agent_research_lab/evaluation/report.py
+index 51b5909..321500d 100644
+--- a/src/multi_agent_research_lab/evaluation/report.py
++++ b/src/multi_agent_research_lab/evaluation/report.py
+@@ -12,7 +12,12 @@ def render_markdown_report(metrics: list[BenchmarkMetrics]) -> str:
+     if not metrics:
+         return "\n".join(title + ["No benchmark metrics are available.", ""])
+ 
+-    table = ["## Summary", "", "| Run | Latency (s) | Cost (USD) | Quality | Notes |", "|---|---:|---:|---:|---:|"]
++    table = [
++        "## Summary",
++        "",
++        "| Run | Latency (s) | Cost (USD) | Quality | Notes |",
++        "|---|---:|---:|---:|---:|",
++    ]
+     durations = []
+     costs = []
+     qualities = []
+@@ -20,7 +25,9 @@ def render_markdown_report(metrics: list[BenchmarkMetrics]) -> str:
+     for item in metrics:
+         cost = "" if item.estimated_cost_usd is None else f"{item.estimated_cost_usd:.4f}"
+         quality = "" if item.quality_score is None else f"{item.quality_score:.1f}"
+-        table.append(f"| {item.run_name} | {item.latency_seconds:.2f} | {cost} | {quality} | {item.notes} |")
++        table.append(
++            f"| {item.run_name} | {item.latency_seconds:.2f} | {cost} | {quality} | {item.notes} |"
++        )
+         durations.append(item.latency_seconds)
+         if item.estimated_cost_usd is not None:
+             costs.append(item.estimated_cost_usd)
+@@ -50,12 +57,18 @@ def render_markdown_report(metrics: list[BenchmarkMetrics]) -> str:
+         note_lines.append("")
+ 
+     extra = [
+-        "", "## Observations", "",
+-        "- Use the comparison table above to identify whether the multi-agent run improves quality at the cost of additional latency.",
++        "",
++        "## Observations",
++        "",
++        (
++            "- Use the comparison table above to identify whether the multi-agent run improves "
++            "quality at the cost of additional latency."
++        ),
+         "- Verify source citation coverage and error summaries in the notes for each run.",
+         "- Replace this report with screenshots or trace links when available.",
+         "",
+-        "## Next Steps", "",
++        "## Next Steps",
++        "",
+         "- Add charts or visualizations if rendering to HTML.",
+         "- Include agent trace links and detailed per-step diagnostics.",
+     ]
+diff --git a/src/multi_agent_research_lab/graph/workflow.py b/src/multi_agent_research_lab/graph/workflow.py
+index 321b373..d4ff0b2 100644
+--- a/src/multi_agent_research_lab/graph/workflow.py
++++ b/src/multi_agent_research_lab/graph/workflow.py
+@@ -1,6 +1,7 @@
+ """LangGraph workflow skeleton."""
+ 
+-from multi_agent_research_lab.core.errors import StudentTodoError
++from multi_agent_research_lab.agents.base import BaseAgent
++from multi_agent_research_lab.core.config import get_settings
+ from multi_agent_research_lab.core.state import ResearchState
+ from multi_agent_research_lab.observability.tracing import trace_span
+ 
+@@ -11,7 +12,7 @@ class MultiAgentWorkflow:
+     Keep orchestration here; keep agent internals in `agents/`.
+     """
+ 
+-    def build(self) -> dict[str, object]:
++    def build(self) -> dict[str, BaseAgent]:
+         """Create the workflow graph as a set of agent nodes.
+ 
+         Each node is a worker agent that can update shared state. The supervisor
+@@ -38,14 +39,20 @@ class MultiAgentWorkflow:
+         """Execute the workflow until completion and return the final state."""
+ 
+         graph = self.build()
++        settings = get_settings()
+ 
+         with trace_span("workflow_execution", {"query": state.request.query}):
+             while True:
++                if state.iteration >= settings.max_iterations:
++                    state.errors.append("Workflow stopped: reached MAX_ITERATIONS.")
++                    break
++
+                 with trace_span("supervisor_routing"):
+                     state = graph["supervisor"].run(state)
+ 
+                 if not state.route_history:
+-                    raise StudentTodoError("Supervisor did not record a route.")
++                    state.errors.append("Supervisor did not record a route.")
++                    break
+ 
+                 current_route = state.route_history[-1]
+                 if current_route == "done":
+diff --git a/src/multi_agent_research_lab/observability/tracing.py b/src/multi_agent_research_lab/observability/tracing.py
+index f725e33..96c9b8f 100644
+--- a/src/multi_agent_research_lab/observability/tracing.py
++++ b/src/multi_agent_research_lab/observability/tracing.py
+@@ -8,12 +8,25 @@ import logging
+ from collections.abc import Iterator
+ from contextlib import contextmanager
+ from time import perf_counter
+-from typing import Any
++from typing import Any, cast
+ 
+ logger = logging.getLogger(__name__)
+ 
+ _langfuse_client = None
+-_trace_stack: list[Any] = []
++_trace_stack: list[dict[str, Any]] = []
++
++
++def _push(kind: str, obj: Any) -> None:
++    _trace_stack.append({"kind": kind, "obj": obj})
++
++
++def _pop_expected(kind: str) -> Any | None:
++    if not _trace_stack:
++        return None
++    top = _trace_stack[-1]
++    if top.get("kind") != kind:
++        return None
++    return _trace_stack.pop().get("obj")
+ 
+ 
+ def initialize_langfuse(secret_key: str | None, public_key: str | None, host: str) -> None:
+@@ -47,19 +60,17 @@ def trace_span(name: str, attributes: dict[str, Any] | None = None) -> Iterator[
+ 
+     if _langfuse_client:
+         try:
++            langfuse = cast(Any, _langfuse_client)
+             if not _trace_stack:
+-                # Tạo root trace nếu chưa có
+-                root = _langfuse_client.trace(
+-                    name=name,
+-                    input=attributes or {},
+-                )
+-                _trace_stack.append(root)
++                # Create a root trace once per run, then attach spans beneath it.
++                root = langfuse.trace(name="run", input=attributes or {})
++                _push("trace", root)
+                 langfuse_span = root.span(name=name, input=attributes or {})
+             else:
+-                parent = _trace_stack[-1]
++                parent = _trace_stack[-1]["obj"]
+                 langfuse_span = parent.span(name=name, input=attributes or {})
+-            
+-            _trace_stack.append(langfuse_span)
++
++            _push("span", langfuse_span)
+         except Exception as e:
+             logger.debug(f"Failed to create Langfuse trace: {e}")
+ 
+@@ -70,7 +81,10 @@ def trace_span(name: str, attributes: dict[str, Any] | None = None) -> Iterator[
+         if langfuse_span:
+             try:
+                 langfuse_span.end(output={"duration_seconds": span["duration_seconds"]})
+-                _trace_stack.pop()
++                _pop_expected("span")
++                # If we just closed the last span, close out the root trace context.
++                if _trace_stack and _trace_stack[-1].get("kind") == "trace":
++                    _pop_expected("trace")
+             except Exception as e:
+                 logger.debug(f"Failed to end Langfuse trace: {e}")
+ 
+@@ -83,3 +97,4 @@ def flush_traces() -> None:
+             _langfuse_client.flush()
+         except Exception as e:
+             logger.warning(f"Failed to flush Langfuse: {e}")
++    _trace_stack.clear()
+diff --git a/src/multi_agent_research_lab/services/llm_client.py b/src/multi_agent_research_lab/services/llm_client.py
+index cb16a2a..f86eb42 100644
+--- a/src/multi_agent_research_lab/services/llm_client.py
++++ b/src/multi_agent_research_lab/services/llm_client.py
+@@ -5,12 +5,11 @@ Production note: agents should depend on this interface instead of importing an
+ 
+ import logging
+ from dataclasses import dataclass
+-from typing import Any
++from typing import Any, Literal
+ 
+ from tenacity import retry, stop_after_attempt, wait_exponential
+ 
+ from multi_agent_research_lab.core.config import get_settings
+-from multi_agent_research_lab.core.errors import StudentTodoError
+ from multi_agent_research_lab.observability.tracing import trace_span
+ 
+ logger = logging.getLogger(__name__)
+@@ -25,21 +24,46 @@ class LLMResponse:
+ 
+ 
+ class LLMClient:
+-    """Provider-agnostic LLM client with NVIDIA NIM integration."""
++    """Provider-agnostic LLM client.
++
++    Supports:
++    - OpenAI (via `OPENAI_API_KEY`)
++    - NVIDIA NIM (OpenAI-compatible, via `NVIDIA_API_KEY` + base_url)
++    - Offline fallback (no keys): deterministic local stub for tests/labs
++    """
+ 
+     def __init__(self) -> None:
+         """Initialize LLM client with configuration."""
+         self.settings = get_settings()
+-        self._client = None
++        self._client: Any | None = None
++        self._provider: Literal["openai", "nvidia", "offline"] = "offline"
++
++        openai_client_cls: Any | None
++        try:
++            from openai import OpenAI as _OpenAI
++
++            openai_client_cls = _OpenAI
++        except ImportError:
++            openai_client_cls = None
++
++        if openai_client_cls is None:
++            logger.warning("OpenAI library not installed. Falling back to offline stub.")
++            self._provider = "offline"
++            self._client = None
++            return
++
++        if self.settings.openai_api_key:
++            self._provider = "openai"
++            self._client = openai_client_cls(api_key=self.settings.openai_api_key)
++            return
++
+         if self.settings.nvidia_api_key:
+-            try:
+-                from openai import OpenAI
+-                self._client = OpenAI(
+-                    api_key=self.settings.nvidia_api_key,
+-                    base_url="https://integrate.api.nvidia.com/v1",
+-                )
+-            except ImportError:
+-                logger.warning("OpenAI library not installed. Install with: pip install openai")
++            self._provider = "nvidia"
++            self._client = openai_client_cls(
++                api_key=self.settings.nvidia_api_key,
++                base_url="https://integrate.api.nvidia.com/v1",
++            )
++            return
+ 
+     @retry(
+         stop=stop_after_attempt(3),
+@@ -47,7 +71,7 @@ class LLMClient:
+         reraise=True,
+     )
+     def complete(self, system_prompt: str, user_prompt: str) -> LLMResponse:
+-        """Return a model completion from NVIDIA NIM API with retry logic.
++        """Return a model completion with retry logic.
+ 
+         Args:
+             system_prompt: System context for the model
+@@ -55,28 +79,28 @@ class LLMClient:
+ 
+         Returns:
+             LLMResponse with content and token usage
+-
+-        Raises:
+-            StudentTodoError: If NVIDIA client not configured
+-            Exception: If API call fails after retries
+         """
+ 
+-        if not self._client:
+-            raise StudentTodoError(
+-                "NVIDIA client not configured. Set NVIDIA_API_KEY environment variable."
+-            )
++        if self._provider == "offline" or not self._client:
++            content = self._offline_complete(system_prompt=system_prompt, user_prompt=user_prompt)
++            return LLMResponse(content=content)
++
++        model = (
++            self.settings.openai_model if self._provider == "openai" else self.settings.nvidia_model
++        )
+ 
+         with trace_span(
+             "llm_complete",
+             {
+-                "model": self.settings.nvidia_model,
++                "provider": self._provider,
++                "model": model,
+                 "system_length": len(system_prompt),
+                 "user_length": len(user_prompt),
+             },
+         ):
+             try:
+                 response = self._client.chat.completions.create(
+-                    model=self.settings.nvidia_model,
++                    model=model,
+                     messages=[
+                         {"role": "system", "content": system_prompt},
+                         {"role": "user", "content": user_prompt},
+@@ -93,11 +117,11 @@ class LLMClient:
+                 cost_usd = self._calculate_cost(
+                     input_tokens=input_tokens,
+                     output_tokens=output_tokens,
+-                    model=self.settings.nvidia_model,
++                    model=model,
+                 )
+ 
+                 logger.info(
+-                    f"LLM completion: {self.settings.nvidia_model}, "
++                    f"LLM completion: {self._provider}/{model}, "
+                     f"tokens in/out: {input_tokens}/{output_tokens}, cost: ${cost_usd:.6f}"
+                 )
+ 
+@@ -112,6 +136,29 @@ class LLMClient:
+                 logger.error(f"LLM API error: {e}")
+                 raise
+ 
++    @staticmethod
++    def _offline_complete(system_prompt: str, user_prompt: str) -> str:
++        """Deterministic offline fallback used when no API keys exist.
++
++        This keeps tests and local lab scaffolding runnable without network access.
++        """
++
++        user = user_prompt.strip()
++        if len(user) > 800:
++            user = user[:800] + "..."
++
++        return (
++            "OFFLINE_STUB_RESPONSE\n\n"
++            "I can't call an external LLM because no API key is configured. "
++            "Here's a structured draft you can use as a placeholder:\n\n"
++            f"- Task: {user}\n"
++            "- Key points:\n"
++            "  - Define the topic clearly.\n"
++            "  - Provide 3-5 main ideas with brief explanations.\n"
++            "  - Call out limitations/assumptions.\n"
++            "- Next step: set `OPENAI_API_KEY` (or `NVIDIA_API_KEY`) to enable real completions."
++        )
++
+     @staticmethod
+     def _calculate_cost(
+         input_tokens: int | None,
+@@ -137,4 +184,4 @@ class LLMClient:
+         if output_tokens:
+             cost += (output_tokens / 1000.0) * rates["output"]
+ 
+-        return round(cost, 6)
+\ No newline at end of file
++        return round(cost, 6)
+diff --git a/src/multi_agent_research_lab/services/search_client.py b/src/multi_agent_research_lab/services/search_client.py
+index 3c5ca38..2f99d2a 100644
+--- a/src/multi_agent_research_lab/services/search_client.py
++++ b/src/multi_agent_research_lab/services/search_client.py
+@@ -3,7 +3,6 @@
+ import logging
+ 
+ from multi_agent_research_lab.core.config import get_settings
+-from multi_agent_research_lab.core.errors import StudentTodoError
+ from multi_agent_research_lab.core.schemas import SourceDocument
+ from multi_agent_research_lab.observability.tracing import trace_span
+ 
+@@ -16,13 +15,16 @@ class SearchClient:
+     def __init__(self) -> None:
+         """Initialize search client with configuration."""
+         self.settings = get_settings()
+-        self._client = None
++        self._client: object | None = None
+         if self.settings.tavily_api_key:
+             try:
+-                from tavily import TavilyClient
++                from tavily import TavilyClient  # type: ignore[import-untyped]
++
+                 self._client = TavilyClient(api_key=self.settings.tavily_api_key)
+             except ImportError:
+-                logger.warning("Tavily library not installed. Install with: pip install tavily-python")
++                logger.warning(
++                    "Tavily library not installed. Install with: pip install tavily-python"
++                )
+ 
+     def search(self, query: str, max_results: int = 5) -> list[SourceDocument]:
+         """Search for documents relevant to a query using Tavily or return mock results.
+@@ -51,7 +53,12 @@ class SearchClient:
+         """Search using Tavily API."""
+ 
+         try:
+-            response = self._client.search(query=query, max_results=max_results)
++            if self._client is None:
++                raise RuntimeError("Tavily client not initialized.")
++
++            # TavilyClient is untyped; treat it as Any at the call-site.
++            client = self._client
++            response = client.search(query=query, max_results=max_results)  # type: ignore[attr-defined]
+             results = []
+ 
+             for result in response.get("results", []):
+@@ -79,34 +86,52 @@ class SearchClient:
+                 {
+                     "title": "Machine Learning Fundamentals",
+                     "url": "https://example.com/ml-fundamentals",
+-                    "snippet": "An overview of machine learning concepts, including supervised and unsupervised learning approaches.",
++                    "snippet": (
++                        "An overview of machine learning concepts, including supervised "
++                        "and unsupervised learning approaches."
++                    ),
+                 },
+                 {
+                     "title": "Deep Learning and Neural Networks",
+                     "url": "https://example.com/deep-learning",
+-                    "snippet": "Exploration of neural networks, backpropagation, and modern deep learning architectures.",
++                    "snippet": (
++                        "Exploration of neural networks, backpropagation, and modern deep learning "
++                        "architectures."
++                    ),
+                 },
+                 {
+                     "title": "ML Model Evaluation and Metrics",
+                     "url": "https://example.com/ml-metrics",
+-                    "snippet": "Understanding precision, recall, F1 score, and other evaluation metrics for classification and regression models.",
++                    "snippet": (
++                        "Understanding precision, recall, F1 score, and other evaluation "
++                        "metrics for classification and regression models."
++                    ),
+                 },
+             ],
+             "artificial intelligence": [
+                 {
+                     "title": "AI Systems Overview",
+                     "url": "https://example.com/ai-systems",
+-                    "snippet": "A comprehensive look at AI systems, their capabilities, limitations, and real-world applications.",
++                    "snippet": (
++                        "A comprehensive look at AI systems, their capabilities, limitations, "
++                        "and real-world applications."
++                    ),
+                 },
+                 {
+                     "title": "Natural Language Processing",
+                     "url": "https://example.com/nlp",
+-                    "snippet": "Introduction to NLP techniques, including tokenization, embeddings, transformers, and language models.",
++                    "snippet": (
++                        "Introduction to NLP techniques, including tokenization, embeddings, "
++                        "transformers, and language models."
++                    ),
+                 },
+                 {
+                     "title": "Computer Vision Basics",
+                     "url": "https://example.com/cv",
+-                    "snippet": "Foundational concepts in computer vision including image processing, feature detection, and object recognition.",
++                    "snippet": (
++                        "Foundational concepts in computer vision including image processing, "
++                        "feature detection, and object recognition."
++                    ),
+                 },
+             ],
+         }
+@@ -115,17 +140,26 @@ class SearchClient:
+             {
+                 "title": f"Research on {query}",
+                 "url": f"https://example.com/research-{query.replace(' ', '-').lower()}",
+-                "snippet": f"A detailed exploration of {query}, covering key concepts, current research, and practical applications.",
++                "snippet": (
++                    f"A detailed exploration of {query}, covering key concepts, current research, "
++                    "and practical applications."
++                ),
+             },
+             {
+                 "title": f"Introduction to {query}",
+                 "url": f"https://example.com/intro-{query.replace(' ', '-').lower()}",
+-                "snippet": f"Beginner-friendly guide to understanding {query} with foundational principles and terminology.",
++                "snippet": (
++                    f"Beginner-friendly guide to understanding {query} "
++                    "with foundational principles and terminology."
++                ),
+             },
+             {
+                 "title": f"Advanced Topics in {query}",
+                 "url": f"https://example.com/advanced-{query.replace(' ', '-').lower()}",
+-                "snippet": f"Deep dive into advanced aspects of {query} including recent developments and best practices.",
++                "snippet": (
++                    f"Deep dive into advanced aspects of {query} including recent developments "
++                    "and best practices."
++                ),
+             },
+         ]
+ 
+diff --git a/tests/test_agents_todo.py b/tests/test_agents_todo.py
+index d663dd4..bc46443 100644
+--- a/tests/test_agents_todo.py
++++ b/tests/test_agents_todo.py
+@@ -1,12 +1,10 @@
+-import pytest
+-
+ from multi_agent_research_lab.agents import SupervisorAgent
+-from multi_agent_research_lab.core.errors import StudentTodoError
+ from multi_agent_research_lab.core.schemas import ResearchQuery
+ from multi_agent_research_lab.core.state import ResearchState
+ 
+ 
+-def test_supervisor_is_student_todo() -> None:
++def test_supervisor_routes_to_researcher_first() -> None:
+     state = ResearchState(request=ResearchQuery(query="Explain multi-agent systems"))
+-    with pytest.raises(StudentTodoError):
+-        SupervisorAgent().run(state)
++    result = SupervisorAgent().run(state)
++    assert result.route_history
++    assert result.route_history[-1] == "researcher"
+-- 
+2.42.0.windows.2
+
